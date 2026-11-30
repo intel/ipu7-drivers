@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (C) 2013 - 2024 Intel Corporation */
+/* Copyright (C) 2013 - 2026 Intel Corporation */
 
 #ifndef IPU7_PSYS_H
 #define IPU7_PSYS_H
@@ -9,9 +9,10 @@
 #include <linux/completion.h>
 
 #include "ipu7.h"
+#include "ipu7-bus.h"
 #include "ipu7-fw-psys.h"
 
-#define IPU_PSYS_WORK_QUEUE		system_power_efficient_wq
+#define IPU_PSYS_WORK_QUEUE             system_power_efficient_wq
 
 #define IPU_PSYS_CMD_QUEUE_SIZE      0x20
 #define IPU_PSYS_TASK_QUEUE_SIZE     0x20
@@ -19,18 +20,30 @@
 #define IPU_PSYS_LOG_QUEUE_SIZE      256
 #define IPU_PSYS_OUT_MSG_SIZE        256
 
+#ifdef CONFIG_VIDEO_INTEL_IPU_FPGA
+#define IPU_PSYS_CMD_TIMEOUT_MS         (30 * 1000)
+#define IPU_PSYS_OPEN_CLOSE_TIMEOUT_US  50
+#define IPU_PSYS_OPEN_CLOSE_RETRY       20000
+#else
+#define IPU_PSYS_CMD_TIMEOUT_MS         2000
+#define IPU_PSYS_OPEN_CLOSE_TIMEOUT_US  50
+#define IPU_PSYS_OPEN_CLOSE_RETRY       (10000 / IPU_PSYS_OPEN_CLOSE_TIMEOUT_US)
+#endif
+
+#define FW_LOG_BUF_SIZE			(2 * 1024 * 1024)
+
 /**
  * Each event from FW will be first queued into a
  * event queue, define the queue depth here
  */
-#define TASK_EVENT_QUEUE_SIZE			3U
+#define TASK_EVENT_QUEUE_SIZE                   3U
 /**
  * Each task queue from user will be first queued into
  * a task queue, define the queue depth here
  */
-#define TASK_REQUEST_QUEUE_SIZE			8U
+#define TASK_REQUEST_QUEUE_SIZE                 8U
 
-#define INVALID_STREAM_ID			0xFF
+#define INVALID_STREAM_ID                       0xFF
 /**
  * Task request queues per stream
  *
@@ -38,6 +51,7 @@
  * all the nodes will share the same task queue, maximum
  * queue will be full there.
  */
+
 struct ipu_psys_task_queue {
 	struct ipu_psys_term_buffers task_buffers[MAX_GRAPH_TERMINALS];
 	dma_addr_t ipu7_addr[MAX_GRAPH_TERMINALS];
@@ -112,14 +126,17 @@ struct ipu7_psys {
 	struct cdev cdev;
 	struct device dev;
 
-	struct mutex mutex;	/* Psys various */
+	struct mutex mutex;     /* Psys various */
 	int ready; /* psys fw status */
-	spinlock_t ready_lock;	/* protect psys firmware state */
+	spinlock_t ready_lock;  /* protect psys firmware state */
 
 	struct list_head fhs;
 
 	struct ipu7_psys_pdata *pdata;
 	struct ipu7_bus_device *adev;
+#ifdef IPU_IRQ_POLL
+	struct task_struct *isr_thread;
+#endif
 #ifdef CONFIG_DEBUG_FS
 	struct dentry *debugfsdir;
 #endif
@@ -140,7 +157,7 @@ struct ipu7_psys {
 
 struct ipu7_psys_fh {
 	struct ipu7_psys *psys;
-	struct mutex mutex;	/* Protects bufmap & kcmds fields */
+	struct mutex mutex;     /* Protects bufmap & kcmds fields */
 	struct list_head list;
 	struct list_head bufmap;
 	wait_queue_head_t wait;
@@ -168,10 +185,10 @@ struct ipu7_psys_kbuffer {
 	struct sg_table *sgt;
 	struct dma_buf_attachment *db_attach;
 	struct dma_buf *dbuf;
-	bool valid;	/* True when buffer is usable */
+	bool valid;     /* True when buffer is usable */
 };
 
-#define inode_to_ipu_psys(inode)				\
+#define inode_to_ipu_psys(inode)                                \
 	container_of((inode)->i_cdev, struct ipu7_psys, cdev)
 
 void ipu7_psys_setup_hw(struct ipu7_psys *psys);
@@ -179,6 +196,6 @@ void ipu7_psys_subdomains_power(struct ipu7_psys *psys, bool on);
 void ipu7_psys_handle_events(struct ipu7_psys *psys);
 
 long ipu7_ioctl_dqevent(struct ipu_psys_event *event,
-			struct ipu7_psys_fh *fh, unsigned int f_flags);
+			 struct ipu7_psys_fh *fh, unsigned int f_flags);
 
 #endif /* IPU7_PSYS_H */
