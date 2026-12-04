@@ -177,11 +177,7 @@ void *ipu7_dma_alloc(struct ipu7_bus_device *sys, size_t size,
 	unsigned int i;
 	int ret;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
-	info = kzalloc_obj(*info);
-#else
 	info = kzalloc(sizeof(*info), GFP_KERNEL);
-#endif
 	if (!info)
 		return NULL;
 
@@ -234,10 +230,6 @@ void *ipu7_dma_alloc(struct ipu7_bus_device *sys, size_t size,
 	info->size = size;
 	list_add(&info->list, &mmu->vma_list);
 
-	mutex_lock(&sys->acquire_fw_task_buffer_lock);
-	mmu->tlb_invalidate(mmu, -1);
-	mutex_unlock(&sys->acquire_fw_task_buffer_lock);
-
 	return info->vaddr;
 
 out_unmap:
@@ -271,16 +263,12 @@ void ipu7_dma_free(struct ipu7_bus_device *sys, size_t size, void *vaddr,
 {
 	struct ipu7_mmu *mmu = sys->mmu;
 	struct pci_dev *pdev = sys->isp->pdev;
-	struct iova *iova;
+	struct iova *iova = find_iova(&mmu->dmap->iovad, PHYS_PFN(dma_handle));
 	dma_addr_t pci_dma_addr, ipu7_iova;
 	struct vm_info *info;
 	struct page **pages;
 	unsigned int i;
 
-	if (!mmu || !mmu->dmap)
-		return;
-
-	iova = find_iova(&mmu->dmap->iovad, PHYS_PFN(dma_handle));
 	if (WARN_ON(!iova))
 		return;
 
@@ -314,11 +302,10 @@ void ipu7_dma_free(struct ipu7_bus_device *sys, size_t size, void *vaddr,
 		       PFN_PHYS(iova_size(iova)));
 
 	__free_buffer(pages, size, attrs);
-	__free_iova(&mmu->dmap->iovad, iova);
 
-	mutex_lock(&sys->acquire_fw_task_buffer_lock);
-	mmu->tlb_invalidate(mmu, -1);
-	mutex_unlock(&sys->acquire_fw_task_buffer_lock);
+	mmu->tlb_invalidate(mmu);
+
+	__free_iova(&mmu->dmap->iovad, iova);
 
 	kfree(info);
 }
@@ -367,7 +354,8 @@ void ipu7_dma_unmap_sg(struct ipu7_bus_device *sys, struct scatterlist *sglist,
 {
 	struct device *dev = &sys->auxdev.dev;
 	struct ipu7_mmu *mmu = sys->mmu;
-	struct iova *iova;
+	struct iova *iova = find_iova(&mmu->dmap->iovad,
+				      PHYS_PFN(sg_dma_address(sglist)));
 	struct scatterlist *sg;
 	dma_addr_t pci_dma_addr;
 	unsigned int i;
@@ -375,10 +363,6 @@ void ipu7_dma_unmap_sg(struct ipu7_bus_device *sys, struct scatterlist *sglist,
 	if (!nents)
 		return;
 
-	if (!mmu || !mmu->dmap)
-		return;
-
-	iova = find_iova(&mmu->dmap->iovad, PHYS_PFN(sg_dma_address(sglist)));
 	if (WARN_ON(!iova))
 		return;
 
@@ -402,11 +386,9 @@ void ipu7_dma_unmap_sg(struct ipu7_bus_device *sys, struct scatterlist *sglist,
 		iova->pfn_lo, iova->pfn_hi);
 	ipu7_mmu_unmap(mmu->dmap->mmu_info, PFN_PHYS(iova->pfn_lo),
 		       PFN_PHYS(iova_size(iova)));
-	__free_iova(&mmu->dmap->iovad, iova);
 
-	mutex_lock(&sys->acquire_fw_task_buffer_lock);
-	mmu->tlb_invalidate(mmu, -1);
-	mutex_unlock(&sys->acquire_fw_task_buffer_lock);
+	mmu->tlb_invalidate(mmu);
+	__free_iova(&mmu->dmap->iovad, iova);
 }
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 EXPORT_SYMBOL_NS_GPL(ipu7_dma_unmap_sg, "INTEL_IPU7");
@@ -485,10 +467,6 @@ int ipu7_dma_map_sg(struct ipu7_bus_device *sys, struct scatterlist *sglist,
 
 		iova_addr += PFN_UP(sg_dma_len(sg));
 	}
-
-	mutex_lock(&sys->acquire_fw_task_buffer_lock);
-	mmu->tlb_invalidate(mmu, -1);
-	mutex_unlock(&sys->acquire_fw_task_buffer_lock);
 
 	dev_dbg(dev, "dmamap %d ents %zu pages mapped\n", nents, npages);
 

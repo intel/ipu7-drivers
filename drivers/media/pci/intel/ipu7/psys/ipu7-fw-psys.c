@@ -246,13 +246,17 @@ void ipu7_fw_psys_close(struct ipu7_psys *psys)
 		dev_err(&psys->dev, "wait dev close timeout!\n");
 }
 
-static void
+/* skip profile, return false */
+static bool
 ipu7_fw_psys_build_node_profile(const struct node_profile *profile,
-				void **buf_ptr_ptr)
+				void **buf_ptr_ptr, const void *buf_end)
 {
 	struct ipu7_msg_cb_profile *cb_profile =
 		(struct ipu7_msg_cb_profile *)*buf_ptr_ptr;
 	u16 buf_size = sizeof(*cb_profile);
+
+	if ((const u8 *)*buf_ptr_ptr + buf_size > (const u8 *)buf_end)
+		return false;
 
 	memcpy(cb_profile->profile_base.teb, profile->teb,
 	       sizeof(cb_profile->profile_base.teb));
@@ -266,16 +270,21 @@ ipu7_fw_psys_build_node_profile(const struct node_profile *profile,
 	cb_profile->profile_base.tlv_header.tlv_len32 = TLV_SIZE(buf_size);
 
 	*buf_ptr_ptr += buf_size;
+	return true;
 }
 
 /* skip term, return false */
 static bool ipu7_fw_psys_build_node_term(const struct node_ternimal *term,
-					 void **buf_ptr_ptr)
+					 void **buf_ptr_ptr,
+					 const void *buf_end)
 {
 	struct ipu7_msg_term *msg_term = (struct ipu7_msg_term *)*buf_ptr_ptr;
 	u16 buf_size = sizeof(*msg_term);
 
 	if (!term->term_id && !term->buf_size)
+		return false;
+
+	if ((const u8 *)*buf_ptr_ptr + buf_size > (const u8 *)buf_end)
 		return false;
 
 	memset(msg_term, 0, sizeof(*msg_term));
@@ -293,13 +302,16 @@ static bool ipu7_fw_psys_build_node_term(const struct node_ternimal *term,
 
 /* When skip processing node, just return false */
 static bool ipu7_fw_psys_build_node(const struct graph_node *node,
-				    void **buf_ptr_ptr)
+				    void **buf_ptr_ptr, const void *buf_end)
 {
 	struct ipu7_msg_node *msg_node = (struct ipu7_msg_node *)*buf_ptr_ptr;
 	u16 buf_size = sizeof(*msg_node);
 	bool ret = false;
 	u8 i = 0;
 	u8 max_terms = 0;
+
+	if ((const u8 *)*buf_ptr_ptr + buf_size > (const u8 *)buf_end)
+		return false;
 
 	memset(msg_node, 0, sizeof(*msg_node));
 	/**
@@ -332,8 +344,9 @@ static bool ipu7_fw_psys_build_node(const struct graph_node *node,
 		(u16)((uintptr_t)*buf_ptr_ptr
 		      - (uintptr_t)&msg_node->profiles_list);
 	for (i = 0; i < ARRAY_SIZE(node->profiles); i++) {
-		ipu7_fw_psys_build_node_profile(&node->profiles[i],
-						buf_ptr_ptr);
+		if (!ipu7_fw_psys_build_node_profile(&node->profiles[i],
+						     buf_ptr_ptr, buf_end))
+			break;
 		msg_node->profiles_list.num_elems++;
 	}
 
@@ -343,7 +356,7 @@ static bool ipu7_fw_psys_build_node(const struct graph_node *node,
 	max_terms = ARRAY_SIZE(node->terminals);
 	for (i = 0; i < max_terms && i < node->num_terms; i++) {
 		ret = ipu7_fw_psys_build_node_term(&node->terminals[i],
-						   buf_ptr_ptr);
+						   buf_ptr_ptr, buf_end);
 		if (ret)
 			msg_node->terms_list.num_elems++;
 	}
@@ -356,12 +369,15 @@ static bool ipu7_fw_psys_build_node(const struct graph_node *node,
 }
 
 static bool ipu7_fw_psys_build_link(const struct graph_link *link,
-				    void **buf_ptr_ptr)
+				    void **buf_ptr_ptr, const void *buf_end)
 {
 	struct ipu7_msg_link *msg_link = (struct ipu7_msg_link *)*buf_ptr_ptr;
 
 	if (!link->ep_src.node_ctx_id && !link->ep_dst.node_ctx_id &&
 	    !link->ep_src.term_id && !link->ep_dst.term_id)
+		return false;
+
+	if ((const u8 *)*buf_ptr_ptr + sizeof(*msg_link) > (const u8 *)buf_end)
 		return false;
 
 	msg_link->endpoints.ep_src.node_ctx_id = link->ep_src.node_ctx_id;
@@ -394,6 +410,7 @@ int ipu7_fw_psys_graph_open(const struct ipu_psys_graph_info *graph,
 {
 	struct ipu7_syscom_context *ctx = psys->adev->syscom;
 	void *buf_ptr;
+	const void *buf_end;
 	struct ipu7_msg_graph_open *graph_open;
 	u32 buf_size = 0;
 	bool ret = false;
@@ -403,6 +420,9 @@ int ipu7_fw_psys_graph_open(const struct ipu_psys_graph_info *graph,
 	buf_ptr = ipu7_syscom_get_token(ctx, FWPS_MSG_ABI_IN_DEV_QUEUE_ID);
 	if (!buf_ptr)
 		return -ENODATA;
+
+	/* command token is a fixed FWPS_MSG_HOST2FW_MAX_SIZE allocation */
+	buf_end = (const u8 *)buf_ptr + FWPS_MSG_HOST2FW_MAX_SIZE;
 
 	graph_open = (struct ipu7_msg_graph_open *)buf_ptr;
 
@@ -415,7 +435,7 @@ int ipu7_fw_psys_graph_open(const struct ipu_psys_graph_info *graph,
 	graph_open->nodes.head_offset = (u16)((uintptr_t)buf_ptr
 					      - (uintptr_t)&graph_open->nodes);
 	for (i = 0; i < ARRAY_SIZE(ip->nodes); i++) {
-		ret = ipu7_fw_psys_build_node(&ip->nodes[i], &buf_ptr);
+		ret = ipu7_fw_psys_build_node(&ip->nodes[i], &buf_ptr, buf_end);
 		if (ret)
 			graph_open->nodes.num_elems++;
 	}
@@ -423,7 +443,7 @@ int ipu7_fw_psys_graph_open(const struct ipu_psys_graph_info *graph,
 	graph_open->links.head_offset = (u16)((uintptr_t)buf_ptr
 					      - (uintptr_t)&graph_open->links);
 	for (i = 0; i < ARRAY_SIZE(graph->links); i++) {
-		ret = ipu7_fw_psys_build_link(&graph->links[i], &buf_ptr);
+		ret = ipu7_fw_psys_build_link(&graph->links[i], &buf_ptr, buf_end);
 		if (ret)
 			graph_open->links.num_elems++;
 	}
@@ -474,20 +494,11 @@ int ipu7_fw_psys_task_request(const struct ipu_psys_task_request *task,
 	struct ipu7_syscom_context *ctx = psys->adev->syscom;
 	struct ipu7_msg_task *msg = tq->msg_task;
 	struct ia_gofo_msg_indirect *ind;
-	u8 node_ctx_id = task->node_ctx_id;
-	u32 node_q_id;
+	u32 node_q_id = ip->q_id[task->node_ctx_id];
 	u32 teb_hi, teb_lo;
 	u64 teb;
 	u8 i, term_id;
 	u8 num_terms;
-	u8 max_terms;
-
-	if (node_ctx_id >= ip->num_nodes ||
-	    node_ctx_id >= ARRAY_SIZE(ip->nodes) ||
-	    node_ctx_id >= ARRAY_SIZE(ip->q_id))
-		return -EINVAL;
-
-	node_q_id = ip->q_id[node_ctx_id];
 
 	ind = ipu7_syscom_get_token(ctx, node_q_id);
 	if (!ind)
@@ -495,7 +506,7 @@ int ipu7_fw_psys_task_request(const struct ipu_psys_task_request *task,
 
 	memset(msg, 0, sizeof(*msg));
 	msg->graph_id = task->graph_id;
-	msg->node_ctx_id = node_ctx_id;
+	msg->node_ctx_id = task->node_ctx_id;
 	msg->profile_idx = 0U; /* Only one profile on HKR */
 	msg->frame_id = task->frame_id;
 	msg->frag_id = 0U; /* No frag, set to 0 */
@@ -509,16 +520,21 @@ int ipu7_fw_psys_task_request(const struct ipu_psys_task_request *task,
 	memcpy(msg->payload_reuse_bm, task->payload_reuse_bm,
 	       sizeof(task->payload_reuse_bm));
 
-	teb_hi = ip->nodes[node_ctx_id].profiles[0].teb[1];
-	teb_lo = ip->nodes[node_ctx_id].profiles[0].teb[0];
+	teb_hi = ip->nodes[msg->node_ctx_id].profiles[0].teb[1];
+	teb_lo = ip->nodes[msg->node_ctx_id].profiles[0].teb[0];
 	teb = (teb_lo | (((u64)teb_hi) << 32));
 
-	num_terms = ip->nodes[node_ctx_id].num_terms;
-	max_terms = min_t(u8, num_terms, (u8)ARRAY_SIZE(tq->task_buffers));
-	for (i = 0U; i < max_terms; i++) {
+	num_terms = ip->nodes[msg->node_ctx_id].num_terms;
+	/* tq->task_buffers[]/ipu7_addr[] are only MAX_GRAPH_TERMINALS long */
+	if (num_terms > MAX_GRAPH_TERMINALS)
+		num_terms = MAX_GRAPH_TERMINALS;
+
+	for (i = 0U; i < num_terms; i++) {
 		term_id = tq->task_buffers[i].term_id;
-		if (term_id < ARRAY_SIZE(msg->term_buffers) &&
-		    (teb & BIT_ULL(term_id)))
+		/* term_id indexes msg->term_buffers[], IPU_MSG_MAX_NODE_TERMS long */
+		if (term_id >= IPU_MSG_MAX_NODE_TERMS)
+			continue;
+		if ((1U << term_id) & teb)
 			msg->term_buffers[term_id] = tq->ipu7_addr[i];
 	}
 
