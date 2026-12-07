@@ -51,16 +51,23 @@ static int ipu7_psys_get_userpages(struct ipu7_dma_buf_attach *attach)
 {
 	struct vm_area_struct *vma;
 	unsigned long start, end;
-	int npages, array_size;
+	size_t npages, array_size;
 	struct page **pages;
 	struct sg_table *sgt;
 	int ret = -ENOMEM;
-	int nr = 0;
+	long nr = 0;
 	u32 flags;
 
 	start = (unsigned long)attach->userptr;
 	end = PAGE_ALIGN(start + attach->len);
 	npages = PHYS_PFN(end - (start & PAGE_MASK));
+
+	/* pin_user_pages_fast() takes a signed 32-bit page count */
+	if (!npages || npages > INT_MAX) {
+		pr_err("invalid user buffer length %llu\n", attach->len);
+		return -EINVAL;
+	}
+
 	array_size = npages * sizeof(struct page *);
 
 	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
@@ -82,10 +89,10 @@ static int ipu7_psys_get_userpages(struct ipu7_dma_buf_attach *attach)
 	mmap_read_unlock(current->mm);
 
 	flags = FOLL_WRITE | FOLL_FORCE | FOLL_LONGTERM;
-	nr = pin_user_pages_fast(start & PAGE_MASK, npages,
+	nr = pin_user_pages_fast(start & PAGE_MASK, (int)npages,
 				 flags, pages);
-	if (nr < npages) {
-		ret = nr < 0 ? nr : -EFAULT;
+	if (nr < 0 || (size_t)nr < npages) {
+		ret = nr < 0 ? (int)nr : -EFAULT;
 		goto error;
 	}
 
@@ -105,7 +112,7 @@ static int ipu7_psys_get_userpages(struct ipu7_dma_buf_attach *attach)
 error_up_read:
 	mmap_read_unlock(current->mm);
 error:
-	if (nr > 0)
+	if (nr)
 		unpin_user_pages(pages, nr);
 
 	kvfree(pages);
@@ -539,7 +546,15 @@ static int ipu7_psys_release(struct inode *inode, struct file *file)
 			} else {
 				if (dba)
 					ipu7_psys_put_userpages(dba->priv);
-				kfree(kbuf);
+				/*
+				 * kbuf is still the dma-buf's private data
+				 * for GETBUF-exported buffers whose fd may
+				 * still be open; only ipu7_dma_buf_release()
+				 * may free it once the dma-buf's last
+				 * reference is dropped.
+				 */
+				if (!kbuf->userptr)
+					kfree(kbuf);
 			}
 		}
 	}
@@ -836,7 +851,7 @@ static long ipu_psys_graph_open(struct ipu_psys_graph_info *graph,
 				struct ipu7_psys_fh *fh)
 {
 	struct ipu7_psys *psys = fh->psys;
-	int ret;
+	int ret = 0;
 
 	if (fh->ip->graph_state != IPU_MSG_GRAPH_STATE_CLOSED) {
 		dev_err(&psys->dev, "Wrong state %d to open graph %d\n",
@@ -855,16 +870,13 @@ static long ipu_psys_graph_open(struct ipu_psys_graph_info *graph,
 		return -EINVAL;
 	}
 
-	/* Publish the node count once the input is valid; clear it on failure. */
-	fh->ip->num_nodes = graph->num_nodes;
-
 	reinit_completion(&fh->ip->graph_open);
 
 	ret = ipu7_fw_psys_graph_open(graph, psys, fh->ip);
 	if (ret) {
 		dev_err(&psys->dev, "Failed to open graph %d\n",
 			fh->ip->graph_id);
-		goto err_clear_nodes;
+		return ret;
 	}
 
 	fh->ip->graph_state = IPU_MSG_GRAPH_STATE_OPEN_WAIT;
@@ -874,40 +886,19 @@ static long ipu_psys_graph_open(struct ipu_psys_graph_info *graph,
 	if (!ret) {
 		dev_err(&psys->dev, "Open graph %d timeout\n",
 			fh->ip->graph_id);
-		ret = -ETIMEDOUT;
-		goto err_set_closed;
+		fh->ip->graph_state = IPU_MSG_GRAPH_STATE_CLOSED;
+		return -ETIMEDOUT;
 	}
 
 	if (fh->ip->graph_state != IPU_MSG_GRAPH_STATE_OPEN) {
 		dev_err(&psys->dev, "Failed to set graph\n");
-		ret = -EINVAL;
-		goto err_set_closed;
+		fh->ip->graph_state = IPU_MSG_GRAPH_STATE_CLOSED;
+		return -EINVAL;
 	}
 
 	graph->graph_id = fh->ip->graph_id;
 
 	return 0;
-
-err_set_closed:
-	fh->ip->graph_state = IPU_MSG_GRAPH_STATE_CLOSED;
-err_clear_nodes:
-	fh->ip->num_nodes = 0;
-
-	return ret;
-}
-
-static void ipu_psys_cleanup_running_task_queue(struct ipu7_psys_fh *fh)
-{
-	struct ipu7_psys_stream *ip = fh->ip;
-	struct ipu_psys_task_queue *tq;
-	struct ipu_psys_task_queue *tmp;
-
-	mutex_lock(&ip->task_mutex);
-	list_for_each_entry_safe(tq, tmp, &ip->tq_running_list, list) {
-		tq->task_state = IPU_MSG_TASK_STATE_DONE;
-		list_move_tail(&tq->list, &ip->tq_list);
-	}
-	mutex_unlock(&ip->task_mutex);
 }
 
 static long ipu_psys_graph_close(int graph_id, struct ipu7_psys_fh *fh)
@@ -931,7 +922,6 @@ static long ipu_psys_graph_close(int graph_id, struct ipu7_psys_fh *fh)
 	}
 
 	fh->ip->graph_state = IPU_MSG_GRAPH_STATE_CLOSE_WAIT;
-	fh->ip->num_nodes = 0;
 
 	ret = wait_for_completion_timeout(&fh->ip->graph_close,
 					  IPU_FW_CALL_TIMEOUT_JIFFIES);
@@ -946,8 +936,6 @@ static long ipu_psys_graph_close(int graph_id, struct ipu7_psys_fh *fh)
 		fh->ip->graph_state = IPU_MSG_GRAPH_STATE_CLOSED;
 		return -EINVAL;
 	}
-
-	ipu_psys_cleanup_running_task_queue(fh);
 
 	return 0;
 }
@@ -985,14 +973,26 @@ ipu7_psys_get_task_queue(struct ipu7_psys_stream *ip,
 	}
 
 	for (i = 0; i < task->term_buf_count; i++) {
+		u32 data_offset = tq->task_buffers[i].term_buf.data_offset;
+		u32 bytes_used = tq->task_buffers[i].term_buf.bytes_used;
+
 		fd = tq->task_buffers[i].term_buf.base.fd;
 		kbuf = ipu7_psys_lookup_kbuffer(ip->fh, fd);
 		if (!kbuf) {
 			dev_err(dev, "fd %d not found\n", fd);
 			goto unlock;
 		}
-		tq->ipu7_addr[i] = kbuf->dma_addr
-			+ tq->task_buffers[i].term_buf.data_offset;
+
+		/* keep the resulting DMA address inside this fd's own mapping */
+		if (data_offset >= kbuf->len || bytes_used > kbuf->len ||
+		    bytes_used < data_offset) {
+			dev_err(dev,
+				"invalid data_offset %u/bytes_used %u for len %llu on fd %d\n",
+				data_offset, bytes_used, kbuf->len, fd);
+			goto unlock;
+		}
+
+		tq->ipu7_addr[i] = kbuf->dma_addr + data_offset;
 
 		if (prevfd == fd || (tq->task_buffers[i].term_buf.flags &
 				     IPU_BUFFER_FLAG_NO_FLUSH))
@@ -1016,27 +1016,6 @@ unlock:
 	return NULL;
 }
 
-static unsigned int ipu7_psys_get_running_fw_task_count(
-					      struct ipu7_bus_device *adev)
-{
-	struct ipu7_psys *psys = ipu7_bus_get_drvdata(adev);
-	struct ipu7_psys_fh *fh;
-	unsigned int count = 0;
-
-	if (!psys)
-		return 0;
-
-	mutex_lock(&psys->mutex);
-	list_for_each_entry(fh, &psys->fhs, list) {
-		mutex_lock(&fh->ip->task_mutex);
-		count += list_count_nodes(&fh->ip->tq_running_list);
-		mutex_unlock(&fh->ip->task_mutex);
-	}
-	mutex_unlock(&psys->mutex);
-
-	return count;
-}
-
 static long ipu_psys_task_request(struct ipu_psys_task_request *task,
 				  struct ipu7_psys_fh *fh)
 {
@@ -1049,9 +1028,13 @@ static long ipu_psys_task_request(struct ipu_psys_task_request *task,
 		return -EINVAL;
 	}
 
-	mutex_lock(&psys->adev->acquire_fw_task_buffer_lock);
+	/* node_ctx_id indexes fh->ip->nodes[]/q_id[], both MAX_GRAPH_NODES long */
+	if (task->node_ctx_id >= MAX_GRAPH_NODES) {
+		dev_err(&psys->dev, "invalid node_ctx_id %u\n", task->node_ctx_id);
+		return -EINVAL;
+	}
+
 	tq = ipu7_psys_get_task_queue(fh->ip, task);
-	mutex_unlock(&psys->adev->acquire_fw_task_buffer_lock);
 	if (!tq) {
 		dev_err(&psys->dev, "Failed to get task queue\n");
 		return -EINVAL;
@@ -1361,8 +1344,11 @@ static int ipu7_psys_init_debugfs(struct ipu7_psys *psys)
 {
 	struct dentry *file;
 	struct dentry *dir;
-
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
 	dir = debugfs_create_dir("psys", psys->adev->isp->ipu7_dir);
+#else
+	dir = debugfs_create_dir("ipu7-psys", NULL);
+#endif
 	if (IS_ERR(dir))
 		return -ENOMEM;
 
@@ -1474,8 +1460,6 @@ static int ipu7_psys_probe(struct auxiliary_device *auxdev,
 	}
 
 	dev_set_drvdata(dev, psys);
-	adev->get_running_fw_task_count =
-		ipu7_psys_get_running_fw_task_count;
 	mutex_unlock(&ipu7_psys_mutex);
 #ifdef CONFIG_DEBUG_FS
 	psys_fw_log_init(psys);
@@ -1510,12 +1494,8 @@ static void ipu7_psys_remove(struct auxiliary_device *auxdev)
 {
 	struct ipu7_psys *psys = dev_get_drvdata(&auxdev->dev);
 	struct device *dev = &auxdev->dev;
-
-	psys->adev->get_running_fw_task_count = NULL;
 #ifdef CONFIG_DEBUG_FS
-	struct ipu7_device *isp = psys->adev->isp;
-
-	if (isp->ipu7_dir)
+	if (psys->debugfsdir)
 		debugfs_remove_recursive(psys->debugfsdir);
 #endif
 
@@ -1595,7 +1575,7 @@ static struct auxiliary_driver ipu7_psys_driver = {
 	},
 };
 
-static int __init ipu7_psys_driver_init(void)
+static int __init ipu7_psys_init(void)
 {
 	int ret;
 
@@ -1609,15 +1589,14 @@ static int __init ipu7_psys_driver_init(void)
 
 	return ret;
 }
+module_init(ipu7_psys_init);
 
-static void __exit ipu7_psys_driver_exit(void)
+static void __exit ipu7_psys_exit(void)
 {
 	auxiliary_driver_unregister(&ipu7_psys_driver);
 	bus_unregister(&ipu7_psys_bus);
 }
-
-module_init(ipu7_psys_driver_init);
-module_exit(ipu7_psys_driver_exit);
+module_exit(ipu7_psys_exit);
 
 MODULE_AUTHOR("Bingbu Cao <bingbu.cao@intel.com>");
 MODULE_AUTHOR("Qingwu Zhang <qingwu.zhang@intel.com>");

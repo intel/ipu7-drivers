@@ -40,26 +40,6 @@
 #include "ipu7-isys-video.h"
 #include "ipu7-platform-regs.h"
 
-#ifdef CONFIG_VIDEO_INTEL_IPU7_ISYS_RESET
-static int video_release(struct file *file)
-{
-	struct ipu7_isys_video *av = video_drvdata(file);
-
-	dev_dbg(&av->isys->adev->auxdev.dev,
-		"release: %s: enter\n", av->vdev.name);
-	mutex_lock(&av->isys->reset_mutex);
-	while (av->isys->state & RESET_STATE_IN_RESET) {
-		mutex_unlock(&av->isys->reset_mutex);
-		dev_dbg(&av->isys->adev->auxdev.dev,
-			"release: %s: wait for reset\n", av->vdev.name);
-		usleep_range(10000, 11000);
-		mutex_lock(&av->isys->reset_mutex);
-	}
-	mutex_unlock(&av->isys->reset_mutex);
-	return vb2_fop_release(file);
-}
-#endif
-
 const struct ipu7_isys_pixelformat ipu7_isys_pfmts[] = {
 	{V4L2_PIX_FMT_SBGGR12, 16, 12, MEDIA_BUS_FMT_SBGGR12_1X12,
 	 IPU_INSYS_FRAME_FORMAT_RAW16},
@@ -111,6 +91,45 @@ const struct ipu7_isys_pixelformat ipu7_isys_pfmts[] = {
 	 IPU_INSYS_FRAME_FORMAT_RGBA888},
 };
 
+static int video_open(struct file *file)
+{
+#ifdef CONFIG_VIDEO_INTEL_IPU7_ISYS_RESET
+	struct ipu7_isys_video *av = video_drvdata(file);
+	struct ipu7_isys *isys = av->isys;
+	struct ipu7_bus_device *adev = isys->adev;
+
+	mutex_lock(&isys->reset_mutex);
+	if (isys->need_reset) {
+		mutex_unlock(&isys->reset_mutex);
+		dev_warn(&adev->auxdev.dev, "isys power cycle required\n");
+		return -EIO;
+	}
+	mutex_unlock(&isys->reset_mutex);
+
+#endif
+	return v4l2_fh_open(file);
+}
+
+#ifdef CONFIG_VIDEO_INTEL_IPU7_ISYS_RESET
+static int video_release(struct file *file)
+{
+	struct ipu7_isys_video *av = video_drvdata(file);
+
+	dev_dbg(&av->isys->adev->auxdev.dev,
+		"release: %s: enter\n", av->vdev.name);
+	mutex_lock(&av->isys->reset_mutex);
+	while (av->isys->state & RESET_STATE_IN_RESET) {
+		mutex_unlock(&av->isys->reset_mutex);
+		dev_dbg(&av->isys->adev->auxdev.dev,
+			"release: %s: wait for reset\n", av->vdev.name);
+		usleep_range(10000, 11000);
+		mutex_lock(&av->isys->reset_mutex);
+	}
+	mutex_unlock(&av->isys->reset_mutex);
+	return vb2_fop_release(file);
+}
+
+#endif
 const struct ipu7_isys_pixelformat *ipu7_isys_get_isys_format(u32 pixelformat)
 {
 	unsigned int i;
@@ -238,6 +257,7 @@ static void __ipu_isys_vidioc_try_fmt_vid_cap(struct ipu7_isys_video *av,
 			      &f->fmt.pix.bytesperline, &f->fmt.pix.sizeimage);
 
 	f->fmt.pix.field = V4L2_FIELD_NONE;
+	f->fmt.pix.colorspace = V4L2_COLORSPACE_RAW;
 	f->fmt.pix.ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
 	f->fmt.pix.quantization = V4L2_QUANTIZATION_DEFAULT;
 	f->fmt.pix.xfer_func = V4L2_XFER_FUNC_DEFAULT;
@@ -260,12 +280,8 @@ static int ipu7_isys_vidioc_s_fmt_vid_cap(struct file *file, void *fh,
 					  struct v4l2_format *f)
 {
 	struct ipu7_isys_video *av = video_drvdata(file);
-	int ret;
 
-	ret = ipu7_isys_vidioc_try_fmt_vid_cap(file, fh, f);
-	if (ret)
-		return ret;
-
+	ipu7_isys_vidioc_try_fmt_vid_cap(file, fh, f);
 	av->pix_fmt = f->fmt.pix;
 
 	return 0;
@@ -439,22 +455,26 @@ static int ipu7_isys_fw_pin_cfg(struct ipu7_isys_video *av,
 	/* output pin crop */
 	output_pin->crop.line_top = 0;
 	output_pin->crop.line_bottom = 0;
-	output_pin->crop.column_left = 0;
-	output_pin->crop.column_right = 0;
+	if (is_ipu8(isys->adev->isp->hw_ver)) {
+		output_pin->crop.column_left = 0;
+		output_pin->crop.column_right = 0;
+	}
 
 	/* output de-compression */
 	output_pin->dpcm.enable = 0;
 
-	/* upipe_cfg */
-	output_pin->upipe_pin_cfg.opaque_pin_cfg = 0;
-	output_pin->upipe_pin_cfg.plane_offset_1 = 0;
-	output_pin->upipe_pin_cfg.plane_offset_2 = 0;
-	output_pin->upipe_pin_cfg.single_uob_fifo = 0;
-	output_pin->upipe_pin_cfg.shared_uob_fifo = 0;
-	output_pin->upipe_enable = 0;
-	output_pin->binning_factor = 0;
-	/* stupid setting, even unused, SW still need to set a valid value */
-	output_pin->cfa_dim = IPU_INSYS_CFA_DIM_2x2;
+	if (is_ipu8(isys->adev->isp->hw_ver)) {
+		/* upipe_cfg */
+		output_pin->upipe_pin_cfg.opaque_pin_cfg = 0;
+		output_pin->upipe_pin_cfg.plane_offset_1 = 0;
+		output_pin->upipe_pin_cfg.plane_offset_2 = 0;
+		output_pin->upipe_pin_cfg.single_uob_fifo = 0;
+		output_pin->upipe_pin_cfg.shared_uob_fifo = 0;
+		output_pin->upipe_enable = 0;
+		output_pin->binning_factor = 0;
+		/* even unused, SW still needs to set a valid value */
+		output_pin->cfa_dim = IPU_INSYS_CFA_DIM_2x2;
+	}
 
 	/* frame format type */
 	pfmt = ipu7_isys_get_isys_format(av->pix_fmt.pixelformat);
@@ -491,7 +511,6 @@ static int start_stream_firmware(struct ipu7_isys_video *av,
 	if (!msg)
 		return -ENOMEM;
 
-	msg->stream_id = stream->stream_handle;
 	stream_cfg = &msg->fw_msg.stream;
 	stream_cfg->port_id = stream->stream_source;
 	stream_cfg->vc = stream->vc;
@@ -548,7 +567,6 @@ static int start_stream_firmware(struct ipu7_isys_video *av,
 		ret = -ENOMEM;
 		goto out_put_stream_opened;
 	}
-	msg->stream_id = stream->stream_handle;
 	buf = &msg->fw_msg.frame;
 
 	ipu7_isys_buffer_to_fw_frame_buff(buf, stream, bl);
@@ -670,7 +688,6 @@ static void close_streaming_firmware(struct ipu7_isys_video *av)
 			stream->last_sequence);
 
 #endif
-	ipu7_isys_flush_frame_drop(av->isys);
 	put_stream_opened(av);
 }
 
@@ -849,7 +866,6 @@ int ipu7_isys_video_set_streaming(struct ipu7_isys_video *av, int state,
 	struct media_pad *r_pad;
 	struct v4l2_subdev *sd;
 	u32 r_stream = 0;
-	u16 stream_id = stream->stream_handle;
 	int ret = 0;
 
 	dev_dbg(dev, "set stream: %d\n", state);
@@ -874,7 +890,6 @@ int ipu7_isys_video_set_streaming(struct ipu7_isys_video *av, int state,
 		}
 
 		close_streaming_firmware(av);
-		ipu7_cleanup_fw_msg_bufs_by_stream_id(av->isys, stream_id);
 	} else {
 		ret = start_stream_firmware(av, bl);
 		if (ret) {
@@ -931,7 +946,7 @@ static const struct v4l2_file_operations isys_fops = {
 	.poll = vb2_fop_poll,
 	.unlocked_ioctl = video_ioctl2,
 	.mmap = vb2_fop_mmap,
-	.open = v4l2_fh_open,
+	.open = video_open,
 #ifdef CONFIG_VIDEO_INTEL_IPU7_ISYS_RESET
 	.release = video_release,
 #else
@@ -978,12 +993,19 @@ out:
 #ifdef CONFIG_VIDEO_INTEL_IPU7_ISYS_RESET
 void ipu7_isys_fw_close(struct ipu7_isys *isys)
 {
+	int ret = 0;
+
 	mutex_lock(&isys->mutex);
-
 	isys->ref_count--;
-
-	if (!isys->ref_count)
-		ipu7_fw_isys_close(isys);
+	if (!isys->ref_count) {
+		/* need reset when fw close is abnormal */
+		ret = ipu7_fw_isys_close(isys);
+		if (ret) {
+			mutex_lock(&isys->reset_mutex);
+			isys->need_reset = true;
+			mutex_unlock(&isys->reset_mutex);
+		}
+	}
 
 	mutex_unlock(&isys->mutex);
 
@@ -1144,13 +1166,13 @@ int ipu7_isys_video_init(struct ipu7_isys_video *av)
 
 	__ipu_isys_vidioc_try_fmt_vid_cap(av, &format);
 	av->pix_fmt = format.fmt.pix;
-
 #ifdef CONFIG_VIDEO_INTEL_IPU7_ISYS_RESET
 	av->reset = false;
 	av->skipframe = 0;
 	av->start_streaming = 0;
 #endif
 
+	set_bit(V4L2_FL_USES_V4L2_FH, &av->vdev.flags);
 	video_set_drvdata(&av->vdev, av);
 
 	ret = video_register_device(&av->vdev, VFL_TYPE_VIDEO, -1);
