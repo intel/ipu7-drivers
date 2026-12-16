@@ -51,16 +51,23 @@ static int ipu7_psys_get_userpages(struct ipu7_dma_buf_attach *attach)
 {
 	struct vm_area_struct *vma;
 	unsigned long start, end;
-	int npages, array_size;
+	size_t npages, array_size;
 	struct page **pages;
 	struct sg_table *sgt;
 	int ret = -ENOMEM;
-	int nr = 0;
+	long nr = 0;
 	u32 flags;
 
 	start = (unsigned long)attach->userptr;
 	end = PAGE_ALIGN(start + attach->len);
 	npages = PHYS_PFN(end - (start & PAGE_MASK));
+
+	/* pin_user_pages_fast() takes a signed 32-bit page count */
+	if (!npages || npages > INT_MAX) {
+		pr_err("invalid user buffer length %llu\n", attach->len);
+		return -EINVAL;
+	}
+
 	array_size = npages * sizeof(struct page *);
 
 	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
@@ -82,10 +89,12 @@ static int ipu7_psys_get_userpages(struct ipu7_dma_buf_attach *attach)
 	mmap_read_unlock(current->mm);
 
 	flags = FOLL_WRITE | FOLL_FORCE | FOLL_LONGTERM;
-	nr = pin_user_pages_fast(start & PAGE_MASK, npages,
+	nr = pin_user_pages_fast(start & PAGE_MASK, (int)npages,
 				 flags, pages);
-	if (nr < npages)
+	if (nr < 0 || (size_t)nr < npages) {
+		ret = nr < 0 ? (int)nr : -EFAULT;
 		goto error;
+	}
 
 	attach->pages = pages;
 	attach->npages = npages;
@@ -537,7 +546,15 @@ static int ipu7_psys_release(struct inode *inode, struct file *file)
 			} else {
 				if (dba)
 					ipu7_psys_put_userpages(dba->priv);
-				kfree(kbuf);
+				/*
+				 * kbuf is still the dma-buf's private data
+				 * for GETBUF-exported buffers whose fd may
+				 * still be open; only ipu7_dma_buf_release()
+				 * may free it once the dma-buf's last
+				 * reference is dropped.
+				 */
+				if (!kbuf->userptr)
+					kfree(kbuf);
 			}
 		}
 	}
@@ -956,14 +973,26 @@ ipu7_psys_get_task_queue(struct ipu7_psys_stream *ip,
 	}
 
 	for (i = 0; i < task->term_buf_count; i++) {
+		u32 data_offset = tq->task_buffers[i].term_buf.data_offset;
+		u32 bytes_used = tq->task_buffers[i].term_buf.bytes_used;
+
 		fd = tq->task_buffers[i].term_buf.base.fd;
 		kbuf = ipu7_psys_lookup_kbuffer(ip->fh, fd);
 		if (!kbuf) {
 			dev_err(dev, "fd %d not found\n", fd);
 			goto unlock;
 		}
-		tq->ipu7_addr[i] = kbuf->dma_addr
-			+ tq->task_buffers[i].term_buf.data_offset;
+
+		/* keep the resulting DMA address inside this fd's own mapping */
+		if (data_offset >= kbuf->len || bytes_used > kbuf->len ||
+		    bytes_used < data_offset) {
+			dev_err(dev,
+				"invalid data_offset %u/bytes_used %u for len %llu on fd %d\n",
+				data_offset, bytes_used, kbuf->len, fd);
+			goto unlock;
+		}
+
+		tq->ipu7_addr[i] = kbuf->dma_addr + data_offset;
 
 		if (prevfd == fd || (tq->task_buffers[i].term_buf.flags &
 				     IPU_BUFFER_FLAG_NO_FLUSH))
@@ -996,6 +1025,12 @@ static long ipu_psys_task_request(struct ipu_psys_task_request *task,
 
 	if (task->term_buf_count == 0 || !task->task_buffers) {
 		dev_err(&psys->dev, "task_buffer is NULL\n");
+		return -EINVAL;
+	}
+
+	/* node_ctx_id indexes fh->ip->nodes[]/q_id[], both MAX_GRAPH_NODES long */
+	if (task->node_ctx_id >= MAX_GRAPH_NODES) {
+		dev_err(&psys->dev, "invalid node_ctx_id %u\n", task->node_ctx_id);
 		return -EINVAL;
 	}
 
