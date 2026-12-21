@@ -28,7 +28,14 @@ export EXTERNAL_BUILD = 1
 export CONFIG_VIDEO_INTEL_IPU7 = m
 export CONFIG_IPU_BRIDGE = y
 
-ifeq ($(call version_lt,$(KERNEL_VERSION),$(KV_IPU7_ISYS)),true)
+# Kernels whose intel-ipu6 also drives IPU7 need the ipu6-based PSYS
+IPU6_DRIVES_IPU7 := $(shell grep -qw ipu6_ipu7_boot_start_fw \
+	$(KERNEL_SRC)/Module.symvers 2>/dev/null && echo y)
+
+ifeq ($(IPU6_DRIVES_IPU7),y)
+export CONFIG_VIDEO_INTEL_IPU6 = m
+obj-y += drivers/media/pci/intel/ipu6/psys/
+else ifeq ($(call version_lt,$(KERNEL_VERSION),$(KV_IPU7_ISYS)),true)
 obj-y += drivers/media/pci/intel/ipu7/
 else
 obj-y += drivers/media/pci/intel/ipu7/psys/

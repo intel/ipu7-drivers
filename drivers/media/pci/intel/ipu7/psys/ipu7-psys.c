@@ -21,6 +21,9 @@
 #include "ipu7-platform-regs.h"
 #include "ipu7-fw-psys.h"
 
+#ifdef CONFIG_VIDEO_INTEL_IPU_FPGA
+#define DOMAIN_POWE_TIMEOUT_US		(2 * USEC_PER_SEC)
+#else
 #define DOMAIN_POWE_TIMEOUT_US		(200 * USEC_PER_MSEC)
 
 static const struct ipu7_msg_to_str ps_fw_msg[] = {
@@ -396,3 +399,4 @@ long ipu7_ioctl_dqevent(struct ipu_psys_event *event,
 
 	return ret;
 }
+#endif

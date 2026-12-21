@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-// Copyright (C) 2016 - 2024 Intel Corporation
+// Copyright (C) 2016 - 2026 Intel Corporation
 
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -23,13 +23,13 @@
 /*
  * Node resource ID of INSYS, required when there is a link from INSYS to PSYS.
  */
-#define IPU_PSYS_NODE_RSRC_ID_IS	(0xFEU)
+#define IPU_PSYS_NODE_RSRC_ID_IS        (0xFEU)
 
 /*
  * Special node resource ID to identify a generic external node.
  * Required when there is a link to/from IPU and that node.
  */
-#define IPU_PSYS_NODE_RSRC_ID_EXT_IP	(0xFFU)
+#define IPU_PSYS_NODE_RSRC_ID_EXT_IP    (0xFFU)
 
 int ipu7_fw_psys_init(struct ipu7_psys *psys)
 {
@@ -155,7 +155,7 @@ static int ipu7_fw_dev_open(struct ipu7_psys *psys)
 
 	token->max_graphs = IPU_PSYS_MAX_GRAPH_NUMS;
 	token->dev_msg_map = (u8)(IPU_MSG_DEVICE_OPEN_SEND_RESP |
-				  IPU_MSG_DEVICE_OPEN_SEND_IRQ);
+				 IPU_MSG_DEVICE_OPEN_SEND_IRQ);
 	token->enable_power_gating = 0;
 
 	ipu7_syscom_put_token(ctx, FWPS_MSG_ABI_IN_DEV_QUEUE_ID);
@@ -194,6 +194,7 @@ int ipu7_fw_psys_open(struct ipu7_psys *psys)
 	return ret;
 }
 
+/* DEV_CLOSE handshake, mirrors ipu7_fw_dev_open; waits for the fw ack. */
 static int ipu7_fw_dev_close(struct ipu7_psys *psys)
 {
 	struct ipu7_syscom_context *ctx = psys->adev->syscom;
@@ -209,7 +210,7 @@ static int ipu7_fw_dev_close(struct ipu7_psys *psys)
 	token->header.user_token = 0;
 
 	token->dev_msg_map = (u8)(IPU_MSG_DEVICE_CLOSE_SEND_RESP |
-				  IPU_MSG_DEVICE_CLOSE_SEND_IRQ);
+				 IPU_MSG_DEVICE_CLOSE_SEND_IRQ);
 
 	ipu7_syscom_put_token(ctx, FWPS_MSG_ABI_IN_DEV_QUEUE_ID);
 
@@ -246,16 +247,20 @@ void ipu7_fw_psys_close(struct ipu7_psys *psys)
 		dev_err(&psys->dev, "wait dev close timeout!\n");
 }
 
-static void
+/* skip profile, return false */
+static bool
 ipu7_fw_psys_build_node_profile(const struct node_profile *profile,
-				void **buf_ptr_ptr)
+				void **buf_ptr_ptr, const void *buf_end)
 {
 	struct ipu7_msg_cb_profile *cb_profile =
 		(struct ipu7_msg_cb_profile *)*buf_ptr_ptr;
 	u16 buf_size = sizeof(*cb_profile);
 
+	if ((const u8 *)*buf_ptr_ptr + buf_size > (const u8 *)buf_end)
+		return false;
+
 	memcpy(cb_profile->profile_base.teb, profile->teb,
-	       sizeof(cb_profile->profile_base.teb));
+	      sizeof(cb_profile->profile_base.teb));
 
 	memcpy(cb_profile->rbm, profile->rbm, sizeof(cb_profile->rbm));
 	memcpy(cb_profile->deb, profile->deb, sizeof(cb_profile->deb));
@@ -266,16 +271,21 @@ ipu7_fw_psys_build_node_profile(const struct node_profile *profile,
 	cb_profile->profile_base.tlv_header.tlv_len32 = TLV_SIZE(buf_size);
 
 	*buf_ptr_ptr += buf_size;
+	return true;
 }
 
 /* skip term, return false */
 static bool ipu7_fw_psys_build_node_term(const struct node_ternimal *term,
-					 void **buf_ptr_ptr)
+					 void **buf_ptr_ptr,
+					 const void *buf_end)
 {
 	struct ipu7_msg_term *msg_term = (struct ipu7_msg_term *)*buf_ptr_ptr;
 	u16 buf_size = sizeof(*msg_term);
 
 	if (!term->term_id && !term->buf_size)
+		return false;
+
+	if ((const u8 *)*buf_ptr_ptr + buf_size > (const u8 *)buf_end)
 		return false;
 
 	memset(msg_term, 0, sizeof(*msg_term));
@@ -293,13 +303,16 @@ static bool ipu7_fw_psys_build_node_term(const struct node_ternimal *term,
 
 /* When skip processing node, just return false */
 static bool ipu7_fw_psys_build_node(const struct graph_node *node,
-				    void **buf_ptr_ptr)
+				    void **buf_ptr_ptr, const void *buf_end)
 {
 	struct ipu7_msg_node *msg_node = (struct ipu7_msg_node *)*buf_ptr_ptr;
 	u16 buf_size = sizeof(*msg_node);
 	bool ret = false;
 	u8 i = 0;
 	u8 max_terms = 0;
+
+	if ((const u8 *)*buf_ptr_ptr + buf_size > (const u8 *)buf_end)
+		return false;
 
 	memset(msg_node, 0, sizeof(*msg_node));
 	/**
@@ -324,7 +337,11 @@ static bool ipu7_fw_psys_build_node(const struct graph_node *node,
 
 	msg_node->node_rsrc_id = node->node_rsrc_id;
 	msg_node->node_ctx_id = node->node_ctx_id;
+#ifdef IPU_PSYS_FRAGMENT
+	msg_node->num_frags = node->num_frags;
+#else
 	msg_node->num_frags = 1;
+#endif
 
 	*buf_ptr_ptr += buf_size;
 
@@ -332,8 +349,9 @@ static bool ipu7_fw_psys_build_node(const struct graph_node *node,
 		(u16)((uintptr_t)*buf_ptr_ptr
 		      - (uintptr_t)&msg_node->profiles_list);
 	for (i = 0; i < ARRAY_SIZE(node->profiles); i++) {
-		ipu7_fw_psys_build_node_profile(&node->profiles[i],
-						buf_ptr_ptr);
+		if (!ipu7_fw_psys_build_node_profile(&node->profiles[i],
+						     buf_ptr_ptr, buf_end))
+			break;
 		msg_node->profiles_list.num_elems++;
 	}
 
@@ -343,7 +361,7 @@ static bool ipu7_fw_psys_build_node(const struct graph_node *node,
 	max_terms = ARRAY_SIZE(node->terminals);
 	for (i = 0; i < max_terms && i < node->num_terms; i++) {
 		ret = ipu7_fw_psys_build_node_term(&node->terminals[i],
-						   buf_ptr_ptr);
+						   buf_ptr_ptr, buf_end);
 		if (ret)
 			msg_node->terms_list.num_elems++;
 	}
@@ -356,12 +374,15 @@ static bool ipu7_fw_psys_build_node(const struct graph_node *node,
 }
 
 static bool ipu7_fw_psys_build_link(const struct graph_link *link,
-				    void **buf_ptr_ptr)
+				    void **buf_ptr_ptr, const void *buf_end)
 {
 	struct ipu7_msg_link *msg_link = (struct ipu7_msg_link *)*buf_ptr_ptr;
 
 	if (!link->ep_src.node_ctx_id && !link->ep_dst.node_ctx_id &&
 	    !link->ep_src.term_id && !link->ep_dst.term_id)
+		return false;
+
+	if ((const u8 *)*buf_ptr_ptr + sizeof(*msg_link) > (const u8 *)buf_end)
 		return false;
 
 	msg_link->endpoints.ep_src.node_ctx_id = link->ep_src.node_ctx_id;
@@ -394,6 +415,7 @@ int ipu7_fw_psys_graph_open(const struct ipu_psys_graph_info *graph,
 {
 	struct ipu7_syscom_context *ctx = psys->adev->syscom;
 	void *buf_ptr;
+	const void *buf_end;
 	struct ipu7_msg_graph_open *graph_open;
 	u32 buf_size = 0;
 	bool ret = false;
@@ -403,6 +425,9 @@ int ipu7_fw_psys_graph_open(const struct ipu_psys_graph_info *graph,
 	buf_ptr = ipu7_syscom_get_token(ctx, FWPS_MSG_ABI_IN_DEV_QUEUE_ID);
 	if (!buf_ptr)
 		return -ENODATA;
+
+	/* command token is a fixed FWPS_MSG_HOST2FW_MAX_SIZE allocation */
+	buf_end = (const u8 *)buf_ptr + FWPS_MSG_HOST2FW_MAX_SIZE;
 
 	graph_open = (struct ipu7_msg_graph_open *)buf_ptr;
 
@@ -415,7 +440,7 @@ int ipu7_fw_psys_graph_open(const struct ipu_psys_graph_info *graph,
 	graph_open->nodes.head_offset = (u16)((uintptr_t)buf_ptr
 					      - (uintptr_t)&graph_open->nodes);
 	for (i = 0; i < ARRAY_SIZE(ip->nodes); i++) {
-		ret = ipu7_fw_psys_build_node(&ip->nodes[i], &buf_ptr);
+		ret = ipu7_fw_psys_build_node(&ip->nodes[i], &buf_ptr, buf_end);
 		if (ret)
 			graph_open->nodes.num_elems++;
 	}
@@ -423,7 +448,7 @@ int ipu7_fw_psys_graph_open(const struct ipu_psys_graph_info *graph,
 	graph_open->links.head_offset = (u16)((uintptr_t)buf_ptr
 					      - (uintptr_t)&graph_open->links);
 	for (i = 0; i < ARRAY_SIZE(graph->links); i++) {
-		ret = ipu7_fw_psys_build_link(&graph->links[i], &buf_ptr);
+		ret = ipu7_fw_psys_build_link(&graph->links[i], &buf_ptr, buf_end);
 		if (ret)
 			graph_open->links.num_elems++;
 	}
@@ -457,7 +482,7 @@ int ipu7_fw_psys_graph_close(u8 graph_id, struct ipu7_psys *psys)
 
 	token->graph_id = graph_id;
 	token->graph_msg_map = (u8)(IPU_MSG_DEVICE_CLOSE_SEND_RESP
-				    | IPU_MSG_DEVICE_CLOSE_SEND_IRQ);
+				   | IPU_MSG_DEVICE_CLOSE_SEND_IRQ);
 
 	ipu7_syscom_put_token(ctx, FWPS_MSG_ABI_IN_DEV_QUEUE_ID);
 
@@ -507,7 +532,7 @@ int ipu7_fw_psys_task_request(const struct ipu_psys_task_request *task,
 	msg->req_done_irq = 1;
 
 	memcpy(msg->payload_reuse_bm, task->payload_reuse_bm,
-	       sizeof(task->payload_reuse_bm));
+	      sizeof(task->payload_reuse_bm));
 
 	teb_hi = ip->nodes[node_ctx_id].profiles[0].teb[1];
 	teb_lo = ip->nodes[node_ctx_id].profiles[0].teb[0];
@@ -540,6 +565,7 @@ int ipu7_fw_psys_task_request(const struct ipu_psys_task_request *task,
 	return 0;
 }
 
+/* Decodes one incoming fw ack/event TLV; called per-message from ipu7_psys_handle_events(). */
 int ipu7_fw_psys_event_handle(struct ipu7_psys *psys, u8 *buf_ptr)
 {
 	struct ipu7_syscom_context *ctx = psys->adev->syscom;
@@ -591,8 +617,7 @@ int ipu7_fw_psys_get_log(struct ipu7_psys *psys)
 			return -EIO;
 		}
 
-		if (log_size + fw_log->head - fw_log->addr >
-		    FW_LOG_BUF_SIZE)
+		if (log_size + fw_log->head - fw_log->addr > FW_LOG_BUF_SIZE)
 			fw_log->head = fw_log->addr;
 
 		memcpy(fw_log->head, (void *)&log_msg->log_info_ts,
@@ -604,11 +629,9 @@ int ipu7_fw_psys_get_log(struct ipu7_psys *psys)
 
 		ipu7_syscom_put_token(psys->adev->syscom,
 				      FWPS_MSG_ABI_OUT_LOG_QUEUE_ID);
-
 		token = ipu7_syscom_get_token(psys->adev->syscom,
-					      FWPS_MSG_ABI_OUT_LOG_QUEUE_ID);
+					       FWPS_MSG_ABI_OUT_LOG_QUEUE_ID);
 	};
 
 	return 0;
 }
-

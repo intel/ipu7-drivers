@@ -47,20 +47,31 @@ static dev_t ipu7_psys_dev_t;
 static DECLARE_BITMAP(ipu7_psys_devices, IPU_PSYS_NUM_DEVICES);
 static DEFINE_MUTEX(ipu7_psys_mutex);
 
+#ifdef IPU_IRQ_POLL
+static int ipu7_psys_isr_run(void *data);
+#endif
+
 static int ipu7_psys_get_userpages(struct ipu7_dma_buf_attach *attach)
 {
 	struct vm_area_struct *vma;
 	unsigned long start, end;
-	int npages, array_size;
+	size_t npages, array_size;
 	struct page **pages;
 	struct sg_table *sgt;
 	int ret = -ENOMEM;
-	int nr = 0;
+	long nr = 0;
 	u32 flags;
 
 	start = (unsigned long)attach->userptr;
 	end = PAGE_ALIGN(start + attach->len);
 	npages = PHYS_PFN(end - (start & PAGE_MASK));
+
+	/* pin_user_pages_fast() takes a signed 32-bit page count */
+	if (!npages || npages > INT_MAX) {
+		pr_err("invalid user buffer length %llu\n", attach->len);
+		return -EINVAL;
+	}
+
 	array_size = npages * sizeof(struct page *);
 
 	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
@@ -82,10 +93,10 @@ static int ipu7_psys_get_userpages(struct ipu7_dma_buf_attach *attach)
 	mmap_read_unlock(current->mm);
 
 	flags = FOLL_WRITE | FOLL_FORCE | FOLL_LONGTERM;
-	nr = pin_user_pages_fast(start & PAGE_MASK, npages,
+	nr = pin_user_pages_fast(start & PAGE_MASK, (int)npages,
 				 flags, pages);
-	if (nr < npages) {
-		ret = nr < 0 ? nr : -EFAULT;
+	if (nr < 0 || (size_t)nr < npages) {
+		ret = nr < 0 ? (int)nr : -EFAULT;
 		goto error;
 	}
 
@@ -462,6 +473,17 @@ static int ipu7_psys_open(struct inode *inode, struct file *file)
 		goto rpm_put;
 	}
 
+#ifdef IPU_IRQ_POLL
+	if (list_empty(&psys->fhs)) {
+		psys->isr_thread = kthread_run(ipu7_psys_isr_run, psys,
+					       IPU_PSYS_NAME);
+
+		if (IS_ERR(psys->isr_thread))
+			goto rpm_put;
+
+		sched_set_fifo(psys->isr_thread);
+	}
+#endif
 	list_add_tail(&fh->list, &psys->fhs);
 
 	mutex_unlock(&psys->mutex);
@@ -539,7 +561,15 @@ static int ipu7_psys_release(struct inode *inode, struct file *file)
 			} else {
 				if (dba)
 					ipu7_psys_put_userpages(dba->priv);
-				kfree(kbuf);
+				/*
+				 * kbuf is still the dma-buf's private data
+				 * for GETBUF-exported buffers whose fd may
+				 * still be open; only ipu7_dma_buf_release()
+				 * may free it once the dma-buf's last
+				 * reference is dropped.
+				 */
+				if (!kbuf->userptr)
+					kfree(kbuf);
 			}
 		}
 	}
@@ -549,6 +579,13 @@ static int ipu7_psys_release(struct inode *inode, struct file *file)
 
 	mutex_lock(&psys->mutex);
 	list_del(&fh->list);
+
+#ifdef IPU_IRQ_POLL
+	if (list_empty(&psys->fhs) && psys->isr_thread) {
+		kthread_stop(psys->isr_thread);
+		psys->isr_thread = NULL;
+	}
+#endif
 
 	ipu7_psys_put_graph_id(fh);
 	kfree(fh->ip);
@@ -985,14 +1022,26 @@ ipu7_psys_get_task_queue(struct ipu7_psys_stream *ip,
 	}
 
 	for (i = 0; i < task->term_buf_count; i++) {
+		u32 data_offset = tq->task_buffers[i].term_buf.data_offset;
+		u32 bytes_used = tq->task_buffers[i].term_buf.bytes_used;
+
 		fd = tq->task_buffers[i].term_buf.base.fd;
 		kbuf = ipu7_psys_lookup_kbuffer(ip->fh, fd);
 		if (!kbuf) {
 			dev_err(dev, "fd %d not found\n", fd);
 			goto unlock;
 		}
-		tq->ipu7_addr[i] = kbuf->dma_addr
-			+ tq->task_buffers[i].term_buf.data_offset;
+
+		/* keep the resulting DMA address inside this fd's own mapping */
+		if (data_offset >= kbuf->len || bytes_used > kbuf->len ||
+		    bytes_used < data_offset) {
+			dev_err(dev,
+				"invalid data_offset %u/bytes_used %u for len %llu on fd %d\n",
+				data_offset, bytes_used, kbuf->len, fd);
+			goto unlock;
+		}
+
+		tq->ipu7_addr[i] = kbuf->dma_addr + data_offset;
 
 		if (prevfd == fd || (tq->task_buffers[i].term_buf.flags &
 				     IPU_BUFFER_FLAG_NO_FLUSH))
@@ -1046,6 +1095,12 @@ static long ipu_psys_task_request(struct ipu_psys_task_request *task,
 
 	if (task->term_buf_count == 0 || !task->task_buffers) {
 		dev_err(&psys->dev, "task_buffer is NULL\n");
+		return -EINVAL;
+	}
+
+	/* node_ctx_id indexes fh->ip->nodes[]/q_id[], both MAX_GRAPH_NODES long */
+	if (task->node_ctx_id >= MAX_GRAPH_NODES) {
+		dev_err(&psys->dev, "invalid node_ctx_id %u\n", task->node_ctx_id);
 		return -EINVAL;
 	}
 
@@ -1570,6 +1625,35 @@ static irqreturn_t psys_isr_threaded(struct ipu7_bus_device *adev)
 	return IRQ_HANDLED;
 }
 
+#ifdef IPU_IRQ_POLL
+static int ipu7_psys_isr_run(void *data)
+{
+	struct ipu7_psys *psys = data;
+	struct device *dev = &psys->adev->auxdev.dev;
+	int r;
+
+	while (!kthread_should_stop()) {
+		usleep_range(100, 500);
+
+		r = mutex_trylock(&psys->mutex);
+		if (!r)
+			continue;
+		r = pm_runtime_get_if_in_use(dev);
+		if (!r || WARN_ON_ONCE(r < 0)) {
+			mutex_unlock(&psys->mutex);
+			continue;
+		}
+
+		ipu7_psys_handle_events(psys);
+
+		pm_runtime_put(dev);
+		mutex_unlock(&psys->mutex);
+	}
+
+	return 0;
+}
+#endif /* IPU_IRQ_POLL */
+
 static const struct ipu7_auxdrv_data ipu7_psys_auxdrv_data = {
 	.isr_threaded = psys_isr_threaded,
 	.wake_isr_thread = true,
@@ -1577,6 +1661,7 @@ static const struct ipu7_auxdrv_data ipu7_psys_auxdrv_data = {
 
 static const struct auxiliary_device_id ipu7_psys_id_table[] = {
 	{
+		/* Must match the parent intel_ipu7 module's aux device name. */
 		.name = "intel_ipu7.psys",
 		.driver_data = (kernel_ulong_t)&ipu7_psys_auxdrv_data,
 	},
